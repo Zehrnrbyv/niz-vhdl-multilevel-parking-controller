@@ -1,0 +1,11 @@
+# Vivado / xsim simulation & build artifacts
+vhdl/build/
+**/xsim.dir/
+*.jou
+*.log
+*.pb
+*.str
+*.wdb
+*.vcd
+*.backup.*
+.Xil/
