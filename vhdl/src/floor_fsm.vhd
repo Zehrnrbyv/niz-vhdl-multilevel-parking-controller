@@ -1,24 +1,29 @@
 --------------------------------------------------------------------------------
 -- floor_fsm.vhd
--- KAT GEÇİŞ FSM'i (her kat için bir adet, bariyersiz sensör çifti)
+-- KAT GEÇİŞ FSM'i (her rampa için bir adet, bariyersiz sensör çifti)
 --
--- Sensör yerleşimi (kat rampası):
---   A : rampa tarafındaki sensör
---   B : kat tarafındaki sensör
+-- SERİ rampa düzeni (Karar 5):
+--   Giriş -> Rampa1 -> Kat1 -> Rampa2 -> Kat2 -> Rampa3 -> Kat3
+--   Rampa k, Kat k-1 (alt) ile Kat k (üst) arasındadır (Rampa1: giriş katı - Kat1).
+--
+-- Sensör yerleşimi (rampa k):
+--   A : alt taraftaki sensör (Kat k-1 / giriş tarafı)
+--   B : üst taraftaki sensör (Kat k tarafı)
 --
 -- Yön algılama:
---   A -> B : kata GİRİŞ  -> inc_pulse (1 çevrim)
---   B -> A : kattan ÇIKIŞ -> dec_pulse (1 çevrim)
--- Burada her iki yön de geçerlidir; yalnızca aynı anda A=B=1 hatalıdır.
+--   A -> B : YUKARI geçiş -> up_pulse   (1 çevrim)
+--   B -> A : AŞAĞI geçiş  -> down_pulse (1 çevrim)
+-- Bu FSM YALNIZCA yön bilgisini üretir; hangi kat sayacının değişeceğine
+-- occupancy modülü karar verir.
 --
--- F_IN_GAP / F_OUT_GAP: sensörler arasında ölü bölge varsa yön bilgisi
---   GAP_TIMEOUT boyunca korunur. Süre dolarsa araç vazgeçmiş sayılır.
---
--- Sayım yalnızca TAMAMLANMIŞ geçişte yapılır:
---   giriş : B=1 -> B=0 ve A=0  -> inc_pulse
---   çıkış : A=1 -> A=0 ve B=0  -> dec_pulse
---
--- Acil durumda FSM ve sayaçlar DONAR (sayım yapılmaz).
+-- Acil durum bu FSM'i ETKİLEMEZ (bariyer yok; sayım devam eder, Karar 2).
+-- Zaman aşımı / iki sensör aynı anda -> sensor_err darbesi, yarım geçiş
+-- sayılmaz, sensörler boşalınca F_IDLE (Karar 1, 3).
+-- Boşluk (gap) zaman aşımında ise sensor_err verilir ama FSM boşluk
+-- durumunda KALIR: araç devam ederse geçiş normal sayılır; alarm_clr
+-- (operatör onayı) FSM'i F_IDLE'a döndürür (A1 kararı (b)).
+-- Arka arkaya iki araç: kapı FSM'leriyle aynı yöntem (F_*_ONLY / F_*_NEXT).
+-- SINIR: tampon tampona iki araç iki sensörle ayırt edilemez.
 --------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
@@ -26,196 +31,284 @@ use ieee.numeric_std.all;
 
 entity floor_fsm is
   generic (
-    ERROR_TIMEOUT : integer := 500_000_000;   -- 100 MHz'de 5 s
-    GAP_TIMEOUT   : integer := 200_000_000    -- 100 MHz'de 2 s
+    ERROR_TIMEOUT  : integer := 500_000_000;   -- 100 MHz'de 5 s
+    GAP_TIMEOUT    : integer := 200_000_000;   -- 100 MHz'de 2 s
+    STARTUP_CYCLES : integer := 1_004
   );
   port (
     clk        : in  std_logic;
     rst        : in  std_logic;            -- asenkron, aktif-HIGH
-    emergency  : in  std_logic;            -- acil durum: sayımı dondurur
-    sen_a      : in  std_logic;            -- rampa sensörü (filtrelenmiş)
-    sen_b      : in  std_logic;            -- kat sensörü (filtrelenmiş)
-    inc_pulse  : out std_logic;            -- 1 çevrimlik "kata giriş"
-    dec_pulse  : out std_logic;            -- 1 çevrimlik "kattan çıkış"
-    error      : out std_logic             -- alarm
+    sen_a      : in  std_logic;            -- alt sensör (filtrelenmiş)
+    sen_b      : in  std_logic;            -- üst sensör (filtrelenmiş)
+    alarm_clr  : in  std_logic;            -- operatör onayı: boşlukta bekleyen FSM'i bırakır
+    up_pulse   : out std_logic;            -- 1 çevrim: yukarı geçti
+    down_pulse : out std_logic;            -- 1 çevrim: aşağı geçti
+    sensor_err : out std_logic             -- 1 çevrim: sensör/zaman aşımı hatası
   );
 end entity floor_fsm;
 
 architecture rtl of floor_fsm is
 
-  -- Durum isimleri rapor diyagramlarıyla BİREBİR aynıdır.
-  type state_t is (F_IDLE,
-                   F_IN_A,  F_IN_GAP,  F_IN_B,  F_IN_BACKOUT,
-                   F_OUT_A, F_OUT_GAP, F_OUT_B, F_OUT_BACKOUT,
-                   F_ERROR);
+  type state_t is (F_INIT, F_IDLE,
+                   F_UP_A, F_UP_GAP, F_UP_B, F_UP_B_ONLY, F_UP_B_NEXT, F_UP_BACKOUT,
+                   F_DN_B, F_DN_GAP, F_DN_A, F_DN_A_ONLY, F_DN_A_NEXT, F_DN_BACKOUT,
+                   F_WAIT_CLEAR);
 
-  signal state      : state_t := F_IDLE;
-  signal next_state : state_t := F_IDLE;
+  function max3(a, b, c : integer) return integer is
+    variable m : integer := a;
+  begin
+    if b > m then m := b; end if;
+    if c > m then m := c; end if;
+    return m;
+  end function;
 
-  signal cnt     : integer range 0 to ERROR_TIMEOUT-1 := 0;
-  signal gap_cnt : integer range 0 to GAP_TIMEOUT-1 := 0;
-  signal inc_r   : std_logic := '0';
-  signal dec_r   : std_logic := '0';
+  constant TMR_MAX : integer := max3(ERROR_TIMEOUT, GAP_TIMEOUT, STARTUP_CYCLES);
+
+  signal state      : state_t := F_INIT;
+  signal next_state : state_t := F_INIT;
+  signal tmr        : integer range 0 to TMR_MAX := 0;
+
+  signal up_c, dn_c, serr_c : std_logic;
+  signal up_r, dn_r, serr_r : std_logic := '0';
 
 begin
 
   ------------------------------------------------------------------------------
-  -- Durum kaydedicisi, sayaçlar, tamamlanma darbeleri
+  -- Durum kaydedicisi, zamanlayıcı, olay darbeleri
   ------------------------------------------------------------------------------
   process (clk, rst)
   begin
     if rst = '1' then
-      state   <= F_IDLE;
-      cnt     <= 0;
-      gap_cnt <= 0;
-      inc_r   <= '0';
-      dec_r   <= '0';
-
+      state  <= F_INIT;
+      tmr    <= 0;
+      up_r   <= '0';
+      dn_r   <= '0';
+      serr_r <= '0';
     elsif rising_edge(clk) then
-      inc_r <= '0';
-      dec_r <= '0';
-
-      if emergency = '0' then
-        state <= next_state;
-
-        -- Tamamlanmış kata giriş
-        if (state = F_IN_B) and (sen_b = '0') and (sen_a = '0') then
-          inc_r <= '1';
-        end if;
-
-        -- Tamamlanmış kattan çıkış
-        if (state = F_OUT_B) and (sen_a = '0') and (sen_b = '0') then
-          dec_r <= '1';
-        end if;
-
-        -- Zaman aşımı sayacı (yön belirlenmiş geçişlerde)
-        if (state = F_IN_A) or (state = F_IN_B) or (state = F_IN_BACKOUT) or
-           (state = F_OUT_A) or (state = F_OUT_B) or (state = F_OUT_BACKOUT) then
-          if cnt < ERROR_TIMEOUT-1 then
-            cnt <= cnt + 1;
-          end if;
-        else
-          cnt <= 0;
-        end if;
-
-        -- Boşluk (gap) sayacı
-        if (state = F_IN_GAP) or (state = F_OUT_GAP) then
-          if gap_cnt < GAP_TIMEOUT-1 then
-            gap_cnt <= gap_cnt + 1;
-          end if;
-        else
-          gap_cnt <= 0;
-        end if;
+      state  <= next_state;
+      up_r   <= up_c;
+      dn_r   <= dn_c;
+      serr_r <= serr_c;
+      if next_state /= state then
+        tmr <= 0;
+      elsif tmr < TMR_MAX then
+        tmr <= tmr + 1;
       end if;
-      -- emergency='1' iken durum ve sayaçlar donar
     end if;
   end process;
 
   ------------------------------------------------------------------------------
-  -- Sonraki durum mantığı
+  -- Sonraki durum ve olay mantığı
   ------------------------------------------------------------------------------
-  process (state, sen_a, sen_b, cnt, gap_cnt)
+  process (state, sen_a, sen_b, tmr, alarm_clr)
   begin
     next_state <= state;
+    up_c       <= '0';
+    dn_c       <= '0';
+    serr_c     <= '0';
 
     case state is
 
+      when F_INIT =>
+        if tmr >= STARTUP_CYCLES-1 then
+          if (sen_a = '0') and (sen_b = '0') then
+            next_state <= F_IDLE;
+          else
+            next_state <= F_WAIT_CLEAR;     -- reset geçiş ortasında: alarmsız bekle
+          end if;
+        end if;
+
       when F_IDLE =>
         if (sen_a = '1') and (sen_b = '1') then
-          next_state <= F_ERROR;          -- aynı anda iki sensör: hatalı
+          serr_c     <= '1';                -- aynı anda iki sensör: arıza
+          next_state <= F_WAIT_CLEAR;
         elsif sen_a = '1' then
-          next_state <= F_IN_A;           -- kata giriş başladı
+          next_state <= F_UP_A;             -- yukarı geçiş başladı
         elsif sen_b = '1' then
-          next_state <= F_OUT_A;          -- kattan çıkış başladı
+          next_state <= F_DN_B;             -- aşağı geçiş başladı
         end if;
 
-      when F_IN_A =>
+      --------------------------------------------------------- yukarı (A -> B)
+      when F_UP_A =>
         if sen_b = '1' then
-          next_state <= F_IN_B;
+          if sen_a = '1' then
+            next_state <= F_UP_B;
+          else
+            next_state <= F_UP_B_ONLY;
+          end if;
         elsif sen_a = '0' then
-          next_state <= F_IN_GAP;         -- A düştü, B bekleniyor
-        elsif cnt = ERROR_TIMEOUT-1 then
-          next_state <= F_ERROR;
+          next_state <= F_UP_GAP;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
         end if;
 
-      when F_IN_GAP =>
+      when F_UP_GAP =>
         if sen_b = '1' then
-          next_state <= F_IN_B;           -- B geldi: giriş yönü
+          if sen_a = '1' then
+            next_state <= F_UP_B;
+          else
+            next_state <= F_UP_B_ONLY;
+          end if;
         elsif sen_a = '1' then
-          next_state <= F_IN_A;
-        elsif gap_cnt = GAP_TIMEOUT-1 then
-          next_state <= F_IDLE;           -- vazgeçti: sayılmaz
+          next_state <= F_UP_A;
+        elsif tmr >= GAP_TIMEOUT-1 then
+          -- Zaman aşımı: alarm BİR KEZ, durumda kal; yalnızca alarm_clr bırakır
+          if tmr = GAP_TIMEOUT-1 then
+            serr_c <= '1';
+          end if;
+          if alarm_clr = '1' then
+            next_state <= F_IDLE;
+          end if;
         end if;
 
-      when F_IN_B =>
+      when F_UP_B =>                         -- A ve B birlikte dolu
         if sen_b = '0' then
           if sen_a = '0' then
-            next_state <= F_IDLE;         -- giriş TAMAMLANDI (inc_pulse)
+            up_c       <= '1';              -- YUKARI geçiş tamamlandı
+            next_state <= F_IDLE;
           else
-            next_state <= F_IN_BACKOUT;   -- geri geliyor
+            next_state <= F_UP_BACKOUT;
           end if;
-        elsif cnt = ERROR_TIMEOUT-1 then
-          next_state <= F_ERROR;
+        elsif sen_a = '0' then
+          next_state <= F_UP_B_ONLY;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
         end if;
 
-      when F_IN_BACKOUT =>
+      when F_UP_B_ONLY =>                    -- yalnızca B dolu
+        if sen_b = '0' then
+          up_c       <= '1';
+          next_state <= F_IDLE;
+        elsif sen_a = '1' then
+          next_state <= F_UP_B_NEXT;        -- arkadan ikinci araç
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
+        end if;
+
+      when F_UP_B_NEXT =>
+        if sen_b = '0' then
+          up_c       <= '1';                -- 1. araç sayılır, 2. araç IDLE'dan
+          next_state <= F_IDLE;
+        elsif sen_a = '0' then
+          next_state <= F_UP_B_ONLY;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
+        end if;
+
+      when F_UP_BACKOUT =>
         if sen_b = '1' then
-          next_state <= F_IN_B;
-        elsif (sen_a = '0') and (sen_b = '0') then
-          next_state <= F_IDLE;           -- vazgeçti: sayılmaz
-        elsif cnt = ERROR_TIMEOUT-1 then
-          next_state <= F_ERROR;
+          if sen_a = '1' then
+            next_state <= F_UP_B;
+          else
+            next_state <= F_UP_B_ONLY;
+          end if;
+        elsif sen_a = '0' then
+          next_state <= F_IDLE;             -- vazgeçti: sayılmaz
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
         end if;
 
-      when F_OUT_A =>
+      --------------------------------------------------------- aşağı (B -> A)
+      when F_DN_B =>
         if sen_a = '1' then
-          next_state <= F_OUT_B;
+          if sen_b = '1' then
+            next_state <= F_DN_A;
+          else
+            next_state <= F_DN_A_ONLY;
+          end if;
         elsif sen_b = '0' then
-          next_state <= F_OUT_GAP;        -- B düştü, A bekleniyor
-        elsif cnt = ERROR_TIMEOUT-1 then
-          next_state <= F_ERROR;
+          next_state <= F_DN_GAP;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
         end if;
 
-      when F_OUT_GAP =>
+      when F_DN_GAP =>
         if sen_a = '1' then
-          next_state <= F_OUT_B;          -- A geldi: çıkış yönü
+          if sen_b = '1' then
+            next_state <= F_DN_A;
+          else
+            next_state <= F_DN_A_ONLY;
+          end if;
         elsif sen_b = '1' then
-          next_state <= F_OUT_A;
-        elsif gap_cnt = GAP_TIMEOUT-1 then
-          next_state <= F_IDLE;           -- vazgeçti: sayılmaz
+          next_state <= F_DN_B;
+        elsif tmr >= GAP_TIMEOUT-1 then
+          -- Zaman aşımı: alarm BİR KEZ, durumda kal; yalnızca alarm_clr bırakır
+          if tmr = GAP_TIMEOUT-1 then
+            serr_c <= '1';
+          end if;
+          if alarm_clr = '1' then
+            next_state <= F_IDLE;
+          end if;
         end if;
 
-      when F_OUT_B =>
+      when F_DN_A =>                         -- B ve A birlikte dolu
         if sen_a = '0' then
           if sen_b = '0' then
-            next_state <= F_IDLE;         -- çıkış TAMAMLANDI (dec_pulse)
+            dn_c       <= '1';              -- AŞAĞI geçiş tamamlandı
+            next_state <= F_IDLE;
           else
-            next_state <= F_OUT_BACKOUT;  -- geri geliyor
+            next_state <= F_DN_BACKOUT;
           end if;
-        elsif cnt = ERROR_TIMEOUT-1 then
-          next_state <= F_ERROR;
+        elsif sen_b = '0' then
+          next_state <= F_DN_A_ONLY;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
         end if;
 
-      when F_OUT_BACKOUT =>
+      when F_DN_A_ONLY =>
+        if sen_a = '0' then
+          dn_c       <= '1';
+          next_state <= F_IDLE;
+        elsif sen_b = '1' then
+          next_state <= F_DN_A_NEXT;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
+        end if;
+
+      when F_DN_A_NEXT =>
+        if sen_a = '0' then
+          dn_c       <= '1';
+          next_state <= F_IDLE;
+        elsif sen_b = '0' then
+          next_state <= F_DN_A_ONLY;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
+        end if;
+
+      when F_DN_BACKOUT =>
         if sen_a = '1' then
-          next_state <= F_OUT_B;
-        elsif (sen_a = '0') and (sen_b = '0') then
-          next_state <= F_IDLE;           -- vazgeçti: sayılmaz
-        elsif cnt = ERROR_TIMEOUT-1 then
-          next_state <= F_ERROR;
+          if sen_b = '1' then
+            next_state <= F_DN_A;
+          else
+            next_state <= F_DN_A_ONLY;
+          end if;
+        elsif sen_b = '0' then
+          next_state <= F_IDLE;
+        elsif tmr = ERROR_TIMEOUT-1 then
+          serr_c     <= '1';
+          next_state <= F_WAIT_CLEAR;
         end if;
 
-      when F_ERROR =>
-        next_state <= F_ERROR;            -- reset gelene kadar alarm
+      --------------------------------------------------------- hata sonrası
+      when F_WAIT_CLEAR =>
+        if (sen_a = '0') and (sen_b = '0') then
+          next_state <= F_IDLE;
+        end if;
 
     end case;
   end process;
 
-  ------------------------------------------------------------------------------
-  -- Çıkışlar
-  ------------------------------------------------------------------------------
-  inc_pulse <= inc_r;
-  dec_pulse <= dec_r;
-  error     <= '1' when state = F_ERROR else '0';
+  up_pulse   <= up_r;
+  down_pulse <= dn_r;
+  sensor_err <= serr_r;
 
 end architecture rtl;

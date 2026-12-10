@@ -7,6 +7,10 @@
 --        (Döngü küçükten büyüye gider ve sadece "kesin küçük" durumda günceller.)
 --
 -- Çıkış found='0' ise uygun (boş yeri olan) kat yoktur.
+--
+-- Bu modül yalnızca ÖNERİ üretir: araç önerilen kata gitmek zorunda değildir;
+-- rezervasyon tutulmaz (Karar 7b). Acil durumda bir kat sayısı kapasiteyi
+-- aşabilir; böyle bir kat "<" karşılaştırmasıyla doğal olarak aday dışıdır.
 --------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;

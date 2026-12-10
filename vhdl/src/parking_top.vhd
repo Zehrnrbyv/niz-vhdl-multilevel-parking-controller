@@ -3,14 +3,21 @@
 -- ÜST MODÜL: tüm alt sistemleri birbirine bağlar.
 --
 --   Ham sensörler -> sensor_debounce -> {entry_fsm, exit_fsm, floor_fsm x N}
---   Kapı FSM'leri -> occupancy (toplam + kat sayıları, %, seviye, full)
---   occupancy + rezervasyonlar -> floor_alloc -> assigned_floor
---   Tüm FSM hataları -> alarm
+--   Kapı FSM'leri (4 yön kaynağı) + rampa FSM'leri (yukarı/aşağı)
+--       -> occupancy (toplam + kat sayıları, %, seviye, LED, full)
+--   occupancy -> floor_alloc -> assigned_floor (en boş kat ÖNERİSİ)
+--   Hata darbeleri -> alarm register'ları (sensor_alarm, yon_alarm)
 --
--- Rezervasyon mantığı:
---   Giriş tamamlandığında seçilen kat "rezerve" edilir; araç atandığı katın
---   rampasından geçtiğinde (floor_inc) rezervasyon serbest bırakılır.
---   Böylece arka arkaya giren araçlar aynı boş kata yığılmaz.
+-- Alarmlar (Karar 3, 6):
+--   sensor_alarm : cihaz arızası (zaman aşımı, iki sensör aynı anda,
+--                  sayaç alt/üst sınır ihlali)
+--   yon_alarm    : sürücü hatası (normal durumda ters yön)
+--   İkisi de kalıcıdır (latched) ve YALNIZCA alarm_clr ile temizlenir;
+--   reset kullanılmaz çünkü reset sayaçları da sıfırlar. Aynı çevrimde hem
+--   yeni hata hem alarm_clr gelirse yeni hata kazanır (kaybolmaz).
+--
+-- Kat ataması (Karar 7b): rezervasyon YOKTUR; assigned_floor yalnızca o anki
+--   kat sayılarına göre en boş katı öneren kombinasyonel bir çıkıştır.
 --------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
@@ -24,7 +31,8 @@ entity parking_top is
     CAPACITY_PER_FLOOR : integer := 10;
     DEBOUNCE_CYCLES    : integer := 1000;          -- 100 MHz'de 10 us
     ERROR_TIMEOUT      : integer := 500_000_000;   -- 100 MHz'de 5 s
-    GAP_TIMEOUT        : integer := 200_000_000    -- 100 MHz'de 2 s
+    GAP_TIMEOUT        : integer := 200_000_000;   -- 100 MHz'de 2 s
+    CLOSE_DELAY        : integer := 100_000_000    -- 100 MHz'de 1 s
   );
   port (
     clk            : in  std_logic;
@@ -35,10 +43,11 @@ entity parking_top is
     entry_b_raw    : in  std_logic;
     exit_a_raw     : in  std_logic;
     exit_b_raw     : in  std_logic;
-    ramp_a_raw     : in  std_logic_vector(NUM_FLOORS-1 downto 0);
-    ramp_b_raw     : in  std_logic_vector(NUM_FLOORS-1 downto 0);
+    ramp_a_raw     : in  std_logic_vector(NUM_FLOORS-1 downto 0);  -- rampa alt sensörü
+    ramp_b_raw     : in  std_logic_vector(NUM_FLOORS-1 downto 0);  -- rampa üst sensörü
 
     emergency      : in  std_logic;                -- acil durum
+    alarm_clr      : in  std_logic;                -- alarm temizleme butonu
 
     -- Bariyer / reddetme
     entry_barrier  : out std_logic;                -- '1' = açık
@@ -46,46 +55,59 @@ entity parking_top is
     entry_reject   : out std_logic;                -- dolu -> giriş reddi
 
     -- Sayım / doluluk / atama
-    assigned_floor  : out std_logic_vector(FLOOR_IDX_W-1 downto 0);
+    assigned_floor  : out std_logic_vector(FLOOR_IDX_W-1 downto 0);  -- 0 = Kat 1
     total_count     : out unsigned(CNT_W-1 downto 0);
     floor_counts    : out floor_cnt_array;         -- 0..NUM_FLOORS-1 geçerli
     occupancy_pct   : out std_logic_vector(6 downto 0);
     occupancy_level : out std_logic_vector(1 downto 0);
+    level_leds      : out std_logic_vector(3 downto 0);
     full            : out std_logic;
 
-    alarm          : out std_logic                 -- herhangi bir FSM hatası
+    -- Alarmlar
+    sensor_alarm   : out std_logic;                -- cihaz arızası
+    yon_alarm      : out std_logic                 -- ters yön (sürücü hatası)
   );
 end entity parking_top;
 
 architecture rtl of parking_top is
 
+  -- Reset sonrası FSM'lerin beklediği süre: senkronizör (2) + debounce + pay
+  constant STARTUP_CYCLES : integer := DEBOUNCE_CYCLES + 4;
+
   -- Filtrelenmiş sensörler
   signal entry_a, entry_b : std_logic;
   signal exit_a,  exit_b  : std_logic;
   signal ramp_a,  ramp_b  : std_logic_vector(NUM_FLOORS-1 downto 0);
+  signal alarm_clr_s      : std_logic;
+
+  -- emergency için 2-FF senkronizatör (debounce yok: acil durum gecikmesiz olmalı)
+  signal emerg_ff         : std_logic_vector(1 downto 0) := (others => '0');
+  signal emergency_s      : std_logic;
 
   -- Kapı FSM çıkışları
-  signal entry_barrier_s       : std_logic;
-  signal entry_done, exit_done : std_logic;
-  signal entry_rej_s           : std_logic;
-  signal entry_err, exit_err   : std_logic;
+  signal entry_barrier_s           : std_logic;
+  signal entry_done, entry_rev     : std_logic;
+  signal exit_done,  exit_rev      : std_logic;
+  signal entry_serr, entry_derr    : std_logic;
+  signal exit_serr,  exit_derr     : std_logic;
 
-  -- Kat FSM çıkışları
-  signal floor_inc, floor_dec, floor_err : std_logic_vector(NUM_FLOORS-1 downto 0);
+  -- Rampa FSM çıkışları
+  signal ramp_up, ramp_down, ramp_serr : std_logic_vector(NUM_FLOORS-1 downto 0);
 
   -- Doluluk modülü çıkışları
-  signal total_s : unsigned(CNT_W-1 downto 0);
-  signal fc_s    : floor_cnt_array;
-  signal pct_s   : std_logic_vector(6 downto 0);
-  signal lvl_s   : std_logic_vector(1 downto 0);
-  signal full_s  : std_logic;
+  signal total_s   : unsigned(CNT_W-1 downto 0);
+  signal fc_s      : floor_cnt_array;
+  signal full_s    : std_logic;
+  signal count_err : std_logic;
 
-  -- Kat atama / rezervasyon
-  signal eff_counts   : floor_cnt_array;   -- kat sayısı + rezerve araçlar
+  -- Kat atama
   signal best_floor_s : std_logic_vector(FLOOR_IDX_W-1 downto 0);
-  signal alloc_found  : std_logic;
-  signal assigned_r   : std_logic_vector(FLOOR_IDX_W-1 downto 0) := (others => '0');
-  signal reserved     : floor_cnt_array := (others => (others => '0'));
+
+  -- Alarmlar
+  signal any_serr       : std_logic;
+  signal any_derr       : std_logic;
+  signal sensor_alarm_r : std_logic := '0';
+  signal yon_alarm_r    : std_logic := '0';
 
 begin
 
@@ -93,12 +115,12 @@ begin
     report "NUM_FLOORS 1..MAX_FLOORS araliginda olmalidir"
     severity failure;
 
-  assert (CAPACITY_PER_FLOOR >= 1) and (NUM_FLOORS * CAPACITY_PER_FLOOR <= 2**CNT_W - 1)
+  assert (CAPACITY_PER_FLOOR >= 1) and (NUM_FLOORS * CAPACITY_PER_FLOOR <= CNT_MAX)
     report "Toplam kapasite CNT_W sayac sinirini asiyor"
     severity failure;
 
   ------------------------------------------------------------------------------
-  -- Giriş / çıkış kapısı sensör filtreleri
+  -- Giriş / çıkış kapısı sensör filtreleri + alarm_clr buton filtresi
   ------------------------------------------------------------------------------
   u_db_entry_a : entity work.sensor_debounce
     generic map (DEBOUNCE_CYCLES => DEBOUNCE_CYCLES)
@@ -116,10 +138,31 @@ begin
     generic map (DEBOUNCE_CYCLES => DEBOUNCE_CYCLES)
     port map (clk => clk, rst => rst, raw => exit_b_raw, clean => exit_b);
 
+  u_db_alarm_clr : entity work.sensor_debounce
+    generic map (DEBOUNCE_CYCLES => DEBOUNCE_CYCLES)
+    port map (clk => clk, rst => rst, raw => alarm_clr, clean => alarm_clr_s);
+
   ------------------------------------------------------------------------------
-  -- Kat başına: sensör filtreleri + kat geçiş FSM'i
+  -- emergency senkronizasyonu: asenkron dış girişin metastabilite riskini
+  -- azaltır ve tüm FSM'lerin AYNI çevrimde AYNI değeri görmesini sağlar.
+  -- (Sensör girişleri ve alarm_clr zaten sensor_debounce içindeki 2-FF
+  -- zincirinden geçer.) Gecikme: 2 çevrim (100 MHz'de 20 ns).
   ------------------------------------------------------------------------------
-  gen_floors : for i in 0 to NUM_FLOORS-1 generate
+  process (clk, rst)
+  begin
+    if rst = '1' then
+      emerg_ff <= (others => '0');
+    elsif rising_edge(clk) then
+      emerg_ff <= emerg_ff(0) & emergency;
+    end if;
+  end process;
+
+  emergency_s <= emerg_ff(1);
+
+  ------------------------------------------------------------------------------
+  -- Rampa başına: sensör filtreleri + kat geçiş FSM'i (seri düzen)
+  ------------------------------------------------------------------------------
+  gen_ramps : for i in 0 to NUM_FLOORS-1 generate
 
     u_db_ramp_a : entity work.sensor_debounce
       generic map (DEBOUNCE_CYCLES => DEBOUNCE_CYCLES)
@@ -131,29 +174,32 @@ begin
 
     u_floor_fsm : entity work.floor_fsm
       generic map (
-        ERROR_TIMEOUT => ERROR_TIMEOUT,
-        GAP_TIMEOUT   => GAP_TIMEOUT
+        ERROR_TIMEOUT  => ERROR_TIMEOUT,
+        GAP_TIMEOUT    => GAP_TIMEOUT,
+        STARTUP_CYCLES => STARTUP_CYCLES
       )
       port map (
-        clk       => clk,
-        rst       => rst,
-        emergency => emergency,
-        sen_a     => ramp_a(i),
-        sen_b     => ramp_b(i),
-        inc_pulse => floor_inc(i),
-        dec_pulse => floor_dec(i),
-        error     => floor_err(i)
+        clk        => clk,
+        rst        => rst,
+        sen_a      => ramp_a(i),
+        sen_b      => ramp_b(i),
+        alarm_clr  => alarm_clr_s,
+        up_pulse   => ramp_up(i),
+        down_pulse => ramp_down(i),
+        sensor_err => ramp_serr(i)
       );
 
-  end generate gen_floors;
+  end generate gen_ramps;
 
   ------------------------------------------------------------------------------
   -- Giriş / çıkış kapısı FSM'leri
   ------------------------------------------------------------------------------
   u_entry_fsm : entity work.entry_fsm
     generic map (
-      ERROR_TIMEOUT => ERROR_TIMEOUT,
-      GAP_TIMEOUT   => GAP_TIMEOUT
+      ERROR_TIMEOUT  => ERROR_TIMEOUT,
+      GAP_TIMEOUT    => GAP_TIMEOUT,
+      CLOSE_DELAY    => CLOSE_DELAY,
+      STARTUP_CYCLES => STARTUP_CYCLES
     )
     port map (
       clk          => clk,
@@ -161,27 +207,35 @@ begin
       sen_a        => entry_a,
       sen_b        => entry_b,
       parking_full => full_s,
-      emergency    => emergency,
+      emergency    => emergency_s,
+      alarm_clr    => alarm_clr_s,
       barrier_open => entry_barrier_s,
       entry_done   => entry_done,
-      reject_req   => entry_rej_s,
-      error        => entry_err
+      rev_done     => entry_rev,
+      reject_req   => entry_reject,
+      sensor_err   => entry_serr,
+      dir_err      => entry_derr
     );
 
   u_exit_fsm : entity work.exit_fsm
     generic map (
-      ERROR_TIMEOUT => ERROR_TIMEOUT,
-      GAP_TIMEOUT   => GAP_TIMEOUT
+      ERROR_TIMEOUT  => ERROR_TIMEOUT,
+      GAP_TIMEOUT    => GAP_TIMEOUT,
+      CLOSE_DELAY    => CLOSE_DELAY,
+      STARTUP_CYCLES => STARTUP_CYCLES
     )
     port map (
       clk          => clk,
       rst          => rst,
       sen_a        => exit_a,
       sen_b        => exit_b,
-      emergency    => emergency,
+      emergency    => emergency_s,
+      alarm_clr    => alarm_clr_s,
       barrier_open => exit_barrier,
       exit_done    => exit_done,
-      error        => exit_err
+      rev_done     => exit_rev,
+      sensor_err   => exit_serr,
+      dir_err      => exit_derr
     );
 
   ------------------------------------------------------------------------------
@@ -195,150 +249,79 @@ begin
     port map (
       clk             => clk,
       rst             => rst,
-      entry_done      => entry_done,
-      exit_done       => exit_done,
-      floor_inc       => floor_inc,
-      floor_dec       => floor_dec,
+      entry_in        => entry_done,
+      exit_in         => exit_rev,
+      entry_out       => entry_rev,
+      exit_out        => exit_done,
+      ramp_up         => ramp_up,
+      ramp_down       => ramp_down,
       total_count     => total_s,
       floor_counts    => fc_s,
-      occupancy_pct   => pct_s,
-      occupancy_level => lvl_s,
-      full            => full_s
+      occupancy_pct   => occupancy_pct,
+      occupancy_level => occupancy_level,
+      level_leds      => level_leds,
+      full            => full_s,
+      count_err       => count_err
     );
 
   ------------------------------------------------------------------------------
-  -- Etkin doluluk: kat sayısı + henüz kata ulaşmamış (rezerve) araçlar
+  -- En boş kat önerisi (rezervasyonsuz)
   ------------------------------------------------------------------------------
-  process (fc_s, reserved)
-  begin
-    for i in 0 to MAX_FLOORS-1 loop
-      eff_counts(i) <= fc_s(i) + reserved(i);
-    end loop;
-  end process;
-
   u_floor_alloc : entity work.floor_alloc
     generic map (
       NUM_FLOORS         => NUM_FLOORS,
       CAPACITY_PER_FLOOR => CAPACITY_PER_FLOOR
     )
     port map (
-      floor_counts => eff_counts,
+      floor_counts => fc_s,
       best_floor   => best_floor_s,
-      found        => alloc_found
+      found        => open             -- tüm katlar doluysa entry_reject zaten 1
     );
 
   ------------------------------------------------------------------------------
-  -- Rezervasyonlar ve atanan kat register'ı
+  -- Alarm register'ları: hata darbesi KURAR, alarm_clr TEMİZLER
   ------------------------------------------------------------------------------
-  process (clk, rst)
-    variable res_v        : floor_cnt_array;
-    variable idx_v        : integer range 0 to MAX_FLOORS-1;
-    variable released_v   : boolean;
-    variable parked_after : integer;
-    variable res_sum      : integer;
-    variable tot_after    : integer;
-  begin
-    if rst = '1' then
-      reserved   <= (others => (others => '0'));
-      assigned_r <= (others => '0');
-
-    elsif rising_edge(clk) then
-      res_v := reserved;
-
-      -- Araç bir katın rampasından geçti: öncelikle o katın, yoksa başka bir
-      -- transit rezervasyonu serbest bırak (farklı kata sapma koruması)
-      for i in 0 to NUM_FLOORS-1 loop
-        if floor_inc(i) = '1' then
-          if res_v(i) > 0 then
-            res_v(i) := res_v(i) - 1;
-          else
-            released_v := false;
-            for k in 0 to NUM_FLOORS-1 loop
-              if (not released_v) and (res_v(k) > 0) then
-                res_v(k)   := res_v(k) - 1;
-                released_v := true;
-              end if;
-            end loop;
-          end if;
-        end if;
-      end loop;
-
-      -- Yeni giren araç: katı kilitle ve rezerve et
-      if entry_done = '1' then
-        assigned_r <= best_floor_s;
-        if alloc_found = '1' then
-          idx_v := to_integer(unsigned(best_floor_s));
-          if idx_v < NUM_FLOORS then
-            res_v(idx_v) := res_v(idx_v) + 1;
-          end if;
-        end if;
-      end if;
-
-      -- Hiçbir kata girmeden çıkış kapısından ayrılan transit araç koruması:
-      -- sum(kat_sayıları) + sum(rezerve) <= toplam_araç değişmezini koru
-      parked_after := 0;
-      res_sum      := 0;
-      for i in 0 to NUM_FLOORS-1 loop
-        parked_after := parked_after + to_integer(fc_s(i));
-        if (floor_inc(i) = '1') and (fc_s(i) < CAPACITY_PER_FLOOR) then
-          parked_after := parked_after + 1;
-        end if;
-        if (floor_dec(i) = '1') and (fc_s(i) > 0) then
-          parked_after := parked_after - 1;
-        end if;
-        res_sum := res_sum + to_integer(res_v(i));
-      end loop;
-
-      tot_after := to_integer(total_s);
-      if (entry_done = '1') and (exit_done = '0') and (tot_after < NUM_FLOORS * CAPACITY_PER_FLOOR) then
-        tot_after := tot_after + 1;
-      elsif (exit_done = '1') and (entry_done = '0') and (tot_after > 0) then
-        tot_after := tot_after - 1;
-      end if;
-
-      if (parked_after + res_sum > tot_after) and (res_sum > 0) then
-        released_v := false;
-        for k in 0 to NUM_FLOORS-1 loop
-          if (not released_v) and (res_v(k) > 0) then
-            res_v(k)   := res_v(k) - 1;
-            released_v := true;
-          end if;
-        end loop;
-      end if;
-
-      reserved <= res_v;
-    end if;
-  end process;
-
-  ------------------------------------------------------------------------------
-  -- Alarm: giriş / çıkış / herhangi bir kat FSM hatasının OR'u
-  ------------------------------------------------------------------------------
-  process (entry_err, exit_err, floor_err)
+  process (entry_serr, exit_serr, ramp_serr, count_err)
     variable a : std_logic;
   begin
-    a := entry_err or exit_err;
+    a := entry_serr or exit_serr or count_err;
     for i in 0 to NUM_FLOORS-1 loop
-      a := a or floor_err(i);
+      a := a or ramp_serr(i);
     end loop;
-    alarm <= a;
+    any_serr <= a;
+  end process;
+
+  any_derr <= entry_derr or exit_derr;
+
+  process (clk, rst)
+  begin
+    if rst = '1' then
+      sensor_alarm_r <= '0';
+      yon_alarm_r    <= '0';
+    elsif rising_edge(clk) then
+      if any_serr = '1' then
+        sensor_alarm_r <= '1';               -- yeni hata temizlemeye üstün
+      elsif alarm_clr_s = '1' then
+        sensor_alarm_r <= '0';
+      end if;
+
+      if any_derr = '1' then
+        yon_alarm_r <= '1';
+      elsif alarm_clr_s = '1' then
+        yon_alarm_r <= '0';
+      end if;
+    end if;
   end process;
 
   ------------------------------------------------------------------------------
   -- Çıkış bağlantıları
   ------------------------------------------------------------------------------
-  entry_barrier   <= entry_barrier_s;
-  entry_reject    <= entry_rej_s;
-  -- Giriş bariyeri normal geçiş için açıldığında sürücüye atanacak katı anında
-  -- göster; araç bariyeri geçtikten sonra da kilitlenen değeri koru.
-  assigned_floor  <= best_floor_s when ((entry_barrier_s = '1') or (entry_done = '1')) and
-                                       (emergency = '0') and
-                                       (entry_err = '0') and
-                                       (alloc_found = '1')
-                     else assigned_r;
-  total_count     <= total_s;
-  floor_counts    <= fc_s;
-  occupancy_pct   <= pct_s;
-  occupancy_level <= lvl_s;
-  full            <= full_s;
+  entry_barrier  <= entry_barrier_s;
+  assigned_floor <= best_floor_s;            -- found='0' (her kat dolu) ise 0
+  total_count    <= total_s;
+  floor_counts   <= fc_s;
+  full           <= full_s;
+  sensor_alarm   <= sensor_alarm_r;
+  yon_alarm      <= yon_alarm_r;
 
 end architecture rtl;
