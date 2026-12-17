@@ -5,7 +5,7 @@
 --  2) normal durumda ters yön (dışarıdan 6) arka arkaya iki araç -> 2 sayım
 --     gelen araç): bariyer kapalı        7) acilde ters yön (içeri) -> rev_done
 --  3) geri çekilme (sayılmaz)            8) iki sensör aynı anda -> sensor_err
---  4) acil durumda çıkış sayılır
+--  4) acil durumda çıkış sayılır         9) boşluk (gap) zaman aşımı + alarm_clr
 --------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;

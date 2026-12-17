@@ -1,6 +1,6 @@
 --------------------------------------------------------------------------------
 -- tb_senaryolar.vhd
--- Kararlara göre eklenen 16 uç durum senaryosu (parking_top, 3 kat x 10).
+-- Kararlara göre eklenen 17 uç durum senaryosu (parking_top, 3 kat x 10).
 -- Her senaryo "SNN:" önekiyle raporlanır. Senaryolar sistemin durumunu
 -- birbirine devrettiği için kodda şu SIRAYLA çalıştırılır:
 --   S05, S15, S01, S13, S10, S02, S06, S07, S17, S08, S03, S09, S11,

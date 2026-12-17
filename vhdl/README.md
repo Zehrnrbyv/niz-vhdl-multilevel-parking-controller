@@ -17,9 +17,9 @@ vhdl/
 │   └── parking_top.vhd         # Üst modül (bağlantılar + sensor_alarm / yon_alarm register'ları)
 └── tb/                         # Kendi kendini kontrol eden (self-checking) testbench'ler
     ├── tb_sensor_debounce.vhd  # Sıçrama filtreleme ve asenkron reset
-    ├── tb_entry_fsm.vhd        # Giriş FSM birim testleri (11 senaryo)
-    ├── tb_exit_fsm.vhd         # Çıkış FSM birim testleri (8 senaryo)
-    ├── tb_floor_fsm.vhd        # Rampa FSM birim testleri (8 senaryo)
+    ├── tb_entry_fsm.vhd        # Giriş FSM birim testleri (12 birim testi, 8b dahil)
+    ├── tb_exit_fsm.vhd         # Çıkış FSM birim testleri (9 birim testi)
+    ├── tb_floor_fsm.vhd        # Rampa FSM birim testleri (10 birim testi)
     ├── tb_occupancy.vhd        # Sayım, toplama, sınırlar, %, seviye, LED, kat önerisi
     ├── tb_parking_top.vhd      # 3 kat x 10 araç uçtan uca doldurma / red / acil durum
     └── tb_senaryolar.vhd       # 17 uç durum senaryosu (S01..S17)

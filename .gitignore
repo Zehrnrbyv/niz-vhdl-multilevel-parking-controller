@@ -9,3 +9,9 @@ vhdl/build/
 *.vcd
 *.backup.*
 .Xil/
+
+# Kişisel çalışma dosyaları
+Proje_Inceleme_Raporu.docx
+*.wcfg
+~$*
+.~lock*

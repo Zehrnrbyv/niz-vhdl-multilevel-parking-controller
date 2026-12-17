@@ -7,8 +7,9 @@ Tek giriş kapısı, tek çıkış kapısı, **seri rampa** düzeni ve parametri
 * [`vhdl/src/`](./vhdl/src/) — Sentezlenebilir VHDL-2008 kaynak modülleri (`parking_pkg`, `sensor_debounce`, `entry_fsm`, `exit_fsm`, `floor_fsm`, `occupancy`, `floor_alloc`, `parking_top`)
 * [`vhdl/tb/`](./vhdl/tb/) — Kendi kendini doğrulayan (self-checking) 7 adet testbench (`tb_sensor_debounce`, `tb_entry_fsm`, `tb_exit_fsm`, `tb_floor_fsm`, `tb_occupancy`, `tb_parking_top`, `tb_senaryolar`)
 * [`vhdl/README.md`](./vhdl/README.md) — Tasarım kararları, arayüz, Vivado proje kurulumu ve komut satırı (Vivado `xsim` / GHDL) simülasyon rehberi
-* [`Rapor.pdf`](./Rapor.pdf) — Proje raporu. **Not:** Rapordaki FSM diyagramları ve dalga şekilleri tasarımın önceki sürümüne aittir; güncel durum isimleri `vhdl/README.md` içindedir.
-* [`Proje_Inceleme_Raporu.docx`](./Proje_Inceleme_Raporu.docx) — Projenin ayrıntılı inceleme ve savunma hazırlık belgesi
+* [`Rapor.pdf`](./Rapor.pdf) — Proje raporu (15/14/15 durumlu FSM diyagramları, 7/7 testbench ve 14 Vivado dalga şekli ekran görüntüsü)
+* [`Vivado_Adim_Adim_Rehber.docx`](./Vivado_Adim_Adim_Rehber.docx) — Vivado'da proje kurma, simülasyonu çalıştırma ve rapordaki dalga şekillerini bulma rehberi
+* [`vivado_sim/`](./vivado_sim/) — Vivado simülasyon başlatıcısı ve rapordaki dalga şekillerinin ekran görüntüleri (`ekran_goruntuleri/`)
 
 ## Öne Çıkan Davranışlar
 

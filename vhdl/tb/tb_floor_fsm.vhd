@@ -5,6 +5,7 @@
 --  2) aşağı geçiş (overlap)      6) iki sensör aynı anda -> sensor_err
 --  3) yukarı geçiş (gap)         7) sensör takılması -> sensor_err, sonra normal
 --  4) aşağı geçiş (gap)          8) arka arkaya iki araç yukarı -> 2 darbe
+--  9-10) yukarı ve aşağı yönde boşluk (gap) zaman aşımı + alarm_clr
 --------------------------------------------------------------------------------
 library ieee;
 use ieee.std_logic_1164.all;
